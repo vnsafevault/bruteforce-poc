@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.venv/
+vault_header_dump.bin
