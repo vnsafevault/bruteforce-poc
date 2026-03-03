@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
 """
 VNSafeVault Brute-Force PoC (Python)
-Đọc header dump 512 bytes → brute-force password qua Argon2id + AES-256-GCM
+Đọc vault dump (128MB) → brute-force password → giải mã dữ liệu
 
-Cài đặt: pip install argon2-cffi pycryptodome
+Cài đặt: pip install -r requirements.txt
 
 Cách dùng:
-  1. Chạy Go tool trước để tạo dump:
-     cd src && go run ./cmd/bruteforce
-  2. Chạy Python script:
-     python3 cmd/bruteforce/bruteforce.py vault_header_dump.bin
+  python3 bruteforce.py vault_dump_128mb.bin
 """
 
 import sys
 import time
-import struct
 import hashlib
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, as_completed
 
 try:
     from argon2.low_level import hash_secret_raw, Type
@@ -33,42 +28,36 @@ except ImportError:
 
 
 # ═══════════════════════════════════════════════════════
-# VNSafeVault V3 Header Layout (512 bytes)
+# VNSafeVault V3 Layout
 # ═══════════════════════════════════════════════════════
-# [0:32]    Salt (bytes 0-7 = magic "SECVLT03")
-# [32:44]   Header nonce (12B)
-# [44:56]   Password KEK nonce (12B)
-# [56:104]  Password-wrapped Master Key (48B = 32 key + 16 GCM tag)
-# [104:116] Recovery KEK nonce (12B)
-# [116:164] Recovery-wrapped Master Key (48B)
-# [164:512] GCM encrypted payload
+# [0x000:0x200]       Header V3 (512B)
+# [0x200:0x400200]    DB Slot A (4MB, encrypted)
+# [0x400200:0x800200] DB Slot B (4MB, random)
+# [0x800200:...]      Encrypted file data (4MB chunks)
+# [END-512:END]       Header backup (512B)
 
-SALT_OFFSET = 0
-SALT_END = 32
-PASS_NONCE_OFFSET = 44
-PASS_NONCE_END = 56
-PASS_WRAPPED_OFFSET = 56
-PASS_WRAPPED_END = 104
+HEADER_SIZE = 512
+DB_SLOT_SIZE = 4 * 1024 * 1024
+DATA_START = HEADER_SIZE + 2 * DB_SLOT_SIZE  # 8MB + 512B
 
-# Argon2id parameters (phải khớp với Go code)
+# Header offsets
+SALT_START, SALT_END = 0, 32
+PASS_NONCE_START, PASS_NONCE_END = 44, 56
+PASS_WRAPPED_START, PASS_WRAPPED_END = 56, 104
+
+# Argon2id params (must match Go code)
 ARGON2_TIME = 3
-ARGON2_MEMORY = 64 * 1024  # 64 MB in KB
+ARGON2_MEMORY = 64 * 1024  # 64MB
 ARGON2_THREADS = 4
 KEY_SIZE = 32
+IV_SIZE = 12
+TAG_SIZE = 16
 
 
-def derive_key(password: str, salt: bytes, fingerprint: bytes = None) -> bytes:
-    """Derive AES-256 key từ password + salt bằng Argon2id."""
-    effective_salt = salt
-    if fingerprint:
-        h = hashlib.sha256()
-        h.update(salt)
-        h.update(fingerprint)
-        effective_salt = h.digest()
-
+def derive_key(password: str, salt: bytes) -> bytes:
     return hash_secret_raw(
         secret=password.encode("utf-8"),
-        salt=effective_salt,
+        salt=salt,
         time_cost=ARGON2_TIME,
         memory_cost=ARGON2_MEMORY,
         parallelism=ARGON2_THREADS,
@@ -77,40 +66,24 @@ def derive_key(password: str, salt: bytes, fingerprint: bytes = None) -> bytes:
     )
 
 
-def try_unwrap(kek: bytes, nonce: bytes, wrapped_mk: bytes) -> bool:
-    """Thử giải mã Master Key bằng KEK. True = password đúng."""
+def try_unwrap(kek: bytes, nonce: bytes, wrapped: bytes):
+    """Thử giải mã Master Key. Trả về MK nếu đúng, None nếu sai."""
     try:
+        ct, tag = wrapped[:32], wrapped[32:48]
         cipher = AES.new(kek, AES.MODE_GCM, nonce=nonce)
-        # wrapped_mk = ciphertext (32B) + tag (16B)
-        ciphertext = wrapped_mk[:32]
-        tag = wrapped_mk[32:48]
-        cipher.decrypt_and_verify(ciphertext, tag)
-        return True
+        mk = cipher.decrypt_and_verify(ct, tag)
+        return mk
     except (ValueError, KeyError):
-        return False
+        return None
 
 
-def try_password(args):
-    """Worker function cho multiprocessing."""
-    password, salt, nonce, wrapped_mk = args
-    kek = derive_key(password, salt)
-    return password, try_unwrap(kek, nonce, wrapped_mk)
-
-
-def parse_header(dump: bytes):
-    """Parse V3 header dump."""
-    if len(dump) != 512:
-        raise ValueError(f"Header phải 512 bytes, nhận {len(dump)}")
-
-    magic = dump[0:8]
-    if magic != b"SECVLT03":
-        raise ValueError(f"Magic sai: {magic!r}, expected b'SECVLT03'")
-
-    return {
-        "salt": dump[SALT_OFFSET:SALT_END],
-        "pass_nonce": dump[PASS_NONCE_OFFSET:PASS_NONCE_END],
-        "pass_wrapped_mk": dump[PASS_WRAPPED_OFFSET:PASS_WRAPPED_END],
-    }
+def decrypt_gcm(key: bytes, data: bytes) -> bytes:
+    """Giải mã AES-256-GCM: data = IV(12) || ciphertext || tag(16)."""
+    iv = data[:IV_SIZE]
+    ct_and_tag = data[IV_SIZE:]
+    ct, tag = ct_and_tag[:-TAG_SIZE], ct_and_tag[-TAG_SIZE:]
+    cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
+    return cipher.decrypt_and_verify(ct, tag)
 
 
 def main():
@@ -120,139 +93,148 @@ def main():
     print("═" * 60)
     print()
 
-    # ─── Đọc dump file ───
-    dump_path = sys.argv[1] if len(sys.argv) > 1 else "vault_header_dump.bin"
+    # ─── Đọc dump ───
+    dump_path = sys.argv[1] if len(sys.argv) > 1 else "vault_dump_128mb.bin"
     if not Path(dump_path).exists():
         print(f"❌ Không tìm thấy: {dump_path}")
-        print("   Chạy Go tool trước: go run ./cmd/bruteforce")
+        print("   Tải từ Google Drive hoặc chạy Go tool tạo dump")
         sys.exit(1)
 
     dump = Path(dump_path).read_bytes()
-    header = parse_header(dump)
+    dump_size = len(dump)
 
-    print(f"[1/3] Đọc header dump: {dump_path} ({len(dump)} bytes)")
-    print(f"  Salt:       {header['salt'].hex()}")
-    print(f"  Pass nonce: {header['pass_nonce'].hex()}")
-    print(f"  Wrapped MK: {header['pass_wrapped_mk'].hex()}")
+    # Validate magic
+    magic = dump[0:8]
+    if magic != b"SECVLT03":
+        print(f"❌ Magic sai: {magic!r}")
+        sys.exit(1)
+
+    salt = dump[SALT_START:SALT_END]
+    nonce = dump[PASS_NONCE_START:PASS_NONCE_END]
+    wrapped = dump[PASS_WRAPPED_START:PASS_WRAPPED_END]
+
+    print(f"[1/4] Vault dump: {dump_path} ({dump_size:,} bytes = {dump_size/1024/1024:.1f} MB)")
+    print(f"  Magic:      {magic}")
+    print(f"  Salt:       {salt.hex()}")
+    print(f"  Pass nonce: {nonce.hex()}")
+    print(f"  Wrapped MK: {wrapped.hex()}")
+    print()
+
+    # Verify header backup
+    backup = dump[-HEADER_SIZE:]
+    if backup[0:8] == b"SECVLT03":
+        print(f"  ✅ Header backup found at offset {dump_size - HEADER_SIZE}")
     print()
 
     # ─── Wordlist ───
     wordlist = [
-        # Passwords yếu
-        "123456",
-        "password",
-        "admin",
-        "tunp",
-        "tunp190197",
-        "tunp@190197!",
-        "Tunp@190197",
-        # Passwords gần đúng
-        "tunp@19011997",
-        "tunp190197#",
-        "TUNP@190197",
-        # Password đúng
-        "tunp@190197",
-        # Không bao giờ đến
+        "123456", "password", "admin",
+        "tunp", "tunp190197", "tunp@190197!",
+        "Tunp@190197", "tunp@19011997",
+        "tunp190197#", "TUNP@190197",
+        "tunp@190197",  # correct
         "ShouldNotReachHere",
     ]
 
-    print(f"[2/3] BRUTE-FORCE (sequential)")
+    print(f"[2/4] BRUTE-FORCE")
     print(f"  Wordlist: {len(wordlist)} passwords")
     print(f"  Argon2id: {ARGON2_MEMORY}KB RAM, {ARGON2_TIME} iter, {ARGON2_THREADS} threads")
     print(f"  {'─' * 55}")
 
-    salt = header["salt"]
-    nonce = header["pass_nonce"]
-    wrapped = header["pass_wrapped_mk"]
-
-    total_tried = 0
-    found = False
-    found_password = ""
+    total = 0
+    found_mk = None
+    found_pw = None
     start = time.time()
 
-    for i, candidate in enumerate(wordlist, 1):
+    for i, pw in enumerate(wordlist, 1):
         t0 = time.time()
-        kek = derive_key(candidate, salt)
-        ok = try_unwrap(kek, nonce, wrapped)
-        elapsed = time.time() - t0
-        total_tried += 1
+        kek = derive_key(pw, salt)
+        mk = try_unwrap(kek, nonce, wrapped)
+        dt = time.time() - t0
+        total += 1
 
-        if ok:
-            print(f"  ✅ #{i} [{elapsed*1000:.0f}ms] {candidate:20s} → CRACKED! 🔓")
-            found = True
-            found_password = candidate
+        if mk:
+            print(f"  ✅ #{i} [{dt*1000:.0f}ms] {pw:20s} → CRACKED! 🔓")
+            found_mk = mk
+            found_pw = pw
             break
         else:
-            print(f"  ❌ #{i} [{elapsed*1000:.0f}ms] {candidate:20s} → sai")
+            print(f"  ❌ #{i} [{dt*1000:.0f}ms] {pw:20s} → sai")
 
-    total_time = time.time() - start
-    avg_per_try = total_time / total_tried
-    tries_per_sec = 1.0 / avg_per_try
+    elapsed = time.time() - start
+    rate = total / elapsed
 
     print()
-    print(f"[3/3] KẾT QUẢ")
+    print(f"[3/4] KẾT QUẢ")
     print(f"  {'─' * 55}")
-    print(f"  Tổng thử:    {total_tried} passwords")
-    print(f"  Thời gian:   {total_time:.3f}s")
-    print(f"  TB/password: {avg_per_try*1000:.0f}ms")
-    print(f"  Tốc độ:      {tries_per_sec:.2f} tries/sec")
+    print(f"  Tries:       {total}")
+    print(f"  Thời gian:   {elapsed:.3f}s")
+    print(f"  Tốc độ:      {rate:.2f} tries/sec")
 
-    if found:
-        print(f"\n  🔓 PASSWORD: {found_password}")
-    else:
-        print(f"\n  🔒 Không tìm thấy")
+    if found_mk:
+        print(f"\n  🔓 PASSWORD:   {found_pw}")
+        print(f"  🔑 Master Key: {found_mk.hex()}")
 
-    # ─── Ước tính thực tế ───
+        # ─── Giải mã dữ liệu ───
+        print()
+        print(f"[4/4] GIẢI MÃ DỮ LIỆU")
+        print(f"  {'═' * 55}")
+
+        # Giải mã DB Slot A
+        db_start = HEADER_SIZE
+        # Tìm kích thước thực (IV + ciphertext + tag)
+        # GCM format: IV(12) || ciphertext || tag(16)
+        db_enc = dump[db_start:db_start + DB_SLOT_SIZE]
+        # Tìm vùng data thực (bỏ phần 0 padding)
+        try:
+            db_plain = decrypt_gcm(found_mk, db_enc[:4096])  # thử block nhỏ
+        except Exception:
+            # Thử tìm kích thước chính xác
+            for sz in [1136, 2048, 4096, 8192]:
+                try:
+                    db_plain = decrypt_gcm(found_mk, db_enc[:sz])
+                    break
+                except Exception:
+                    continue
+            else:
+                db_plain = None
+
+        if db_plain:
+            print(f"  ✅ DB Slot A: {len(db_plain)} bytes giải mã thành công")
+            preview = db_plain.decode("utf-8", errors="replace")[:300]
+            print(f"  📄 Preview:\n{preview}")
+        else:
+            print(f"  ⚠️  DB Slot A: không giải mã được (format khác)")
+
+    # ─── Ước tính ───
     print()
     print(f"  {'═' * 55}")
     print(f"  📊 ƯỚC TÍNH BRUTE-FORCE")
     print(f"  {'═' * 55}")
-    print(f"  Tốc độ: {tries_per_sec:.2f} tries/sec (Python, máy này)")
-    print()
+    print(f"  Tốc độ: {rate:.2f} tries/sec (Python)\n")
 
-    scenarios = [
+    for name, space in [
         ("4 số (PIN)", 1e4),
         ("6 chữ thường", 3.08e8),
-        ("8 mixed (a-z,A-Z,0-9,!@#)", 6.1e15),
+        ("8 mixed", 6.1e15),
         ("10 mixed", 3.7e19),
         ("12 mixed", 2.3e23),
-        ("Nokia@1280# (wordlist 100K)", 1e5),
-    ]
-
-    for name, space in scenarios:
-        secs = space / tries_per_sec / 2
-        print(f"  {name:35s} {space:>15.0f} → {human_time(secs)}")
+    ]:
+        secs = space / rate / 2
+        print(f"  {name:25s} → {human_time(secs)}")
 
     print()
-    print(f"  {'═' * 55}")
-    print(f"  SO SÁNH Python vs Go")
-    print(f"  {'═' * 55}")
-    print(f"  Python: {tries_per_sec:.2f} tries/sec")
-    print(f"  Go:     ~25 tries/sec (benchmark trước đó)")
-    print(f"  Ratio:  Go nhanh hơn ~{25/tries_per_sec:.1f}x")
-    print(f"  → Attacker dùng Go/C sẽ nhanh hơn nhiều")
-    print()
 
 
-def human_time(seconds):
-    if seconds < 1:
-        return f"{seconds*1000:.0f}ms"
-    if seconds < 60:
-        return f"{seconds:.1f} giây"
-    if seconds < 3600:
-        return f"{seconds/60:.1f} phút"
-    if seconds < 86400:
-        return f"{seconds/3600:.1f} giờ"
-    if seconds < 86400 * 365:
-        return f"{seconds/86400:.1f} ngày"
-    years = seconds / (86400 * 365)
-    if years < 1000:
-        return f"{years:.0f} năm"
-    if years < 1e6:
-        return f"{years/1000:.0f}K năm"
-    if years < 1e9:
-        return f"{years/1e6:.0f}M năm"
-    return f"{years/1e9:.0f}B năm"
+def human_time(s):
+    if s < 60: return f"{s:.1f} giây"
+    if s < 3600: return f"{s/60:.1f} phút"
+    if s < 86400: return f"{s/3600:.1f} giờ"
+    if s < 86400*365: return f"{s/86400:.0f} ngày"
+    y = s / (86400*365)
+    if y < 1e6: return f"{y/1e3:.0f}K năm"
+    if y < 1e9: return f"{y/1e6:.0f}M năm"
+    return f"{y/1e9:.0f}B năm"
 
 
 if __name__ == "__main__":
