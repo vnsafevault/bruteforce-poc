@@ -30,7 +30,7 @@ pip install -r requirements.txt
 ### 1. Tải vault dump
 
 Tải `vault_dump_128mb.bin` (128MB) từ Google Drive:
-> **[Link Google Drive]** ← cập nhật sau khi upload
+> **[📥 Download vault_dump_128mb.bin](https://drive.google.com/file/d/1CblfWbRDuZt9Cg7PDCkUeBr7BKTt4ogF/view?usp=sharing)**
 
 ### 2. Chạy brute-force
 

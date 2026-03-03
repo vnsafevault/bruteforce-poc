@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .venv/
+output/
+vault_dump_128mb.bin
+vault_header_dump.bin
